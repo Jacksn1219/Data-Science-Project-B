@@ -33,10 +33,21 @@ class ZoneTripStats {
 }
 
 class TaxiDataset {
-  const TaxiDataset({required this.tripCount, required this.zoneStats});
+  const TaxiDataset({
+    required this.tripCount,
+    required this.zoneStats,
+    required this.headers,
+    required this.sampleRows,
+    required this.pickupRowsByZone,
+    required this.dropoffRowsByZone,
+  });
 
   final int tripCount;
   final Map<int, ZoneTripStats> zoneStats;
+  final List<String> headers;
+  final List<TaxiTripRow> sampleRows;
+  final Map<int, List<TaxiTripRow>> pickupRowsByZone;
+  final Map<int, List<TaxiTripRow>> dropoffRowsByZone;
 
   int get totalPickups =>
       zoneStats.values.fold(0, (total, stats) => total + stats.pickups);
@@ -52,7 +63,29 @@ class TaxiDataset {
   }
 }
 
+class TaxiTripRow {
+  const TaxiTripRow({
+    required this.sequence,
+    required this.year,
+    required this.values,
+    required this.columnIndices,
+  });
+
+  final int sequence;
+  final int year;
+  final List<String> values;
+  final Map<String, int> columnIndices;
+
+  String valueFor(String column) {
+    final index = columnIndices[column];
+    return index == null || index >= values.length ? '' : values[index];
+  }
+}
+
 class TaxiDataLoader {
+  static const sampleLimitPerZonePerYear = 25;
+  static const sampleLimitOverall = 200;
+
   static List<TaxiZone> decodeTopology(Map<String, dynamic> topology) {
     final transform = topology['transform'] as Map<String, dynamic>;
     final scale = (transform['scale'] as List).cast<num>();
@@ -102,20 +135,36 @@ class TaxiDataLoader {
     required void Function(String fileName, int rows) onProgress,
   }) async {
     final mutableStats = <int, _MutableZoneStats>{};
+    final headers = <String>{};
+    final sampleRows = <TaxiTripRow>[];
     var tripCount = 0;
+    var sequence = 0;
 
     for (final file in files) {
       var columnIndices = <String, int>{};
+      var fileHeaders = <String>[];
       var fileRows = 0;
+      final year =
+          int.tryParse(
+            RegExp(r'\d{4}').firstMatch(file.uri.pathSegments.last)?.group(0) ??
+                '',
+          ) ??
+          0;
       await for (final row
           in file.openRead().transform(utf8.decoder).transform(csv.decoder)) {
         if (row.isEmpty) continue;
 
         if (columnIndices.isEmpty) {
+          fileHeaders = row
+              .map(
+                (column) => column.toString().replaceFirst('\uFEFF', '').trim(),
+              )
+              .toList(growable: false);
           columnIndices = {
-            for (var index = 0; index < row.length; index++)
-              row[index].toString().replaceFirst('\uFEFF', '').trim(): index,
+            for (var index = 0; index < fileHeaders.length; index++)
+              fileHeaders[index]: index,
           };
+          headers.addAll(fileHeaders);
           if (!columnIndices.containsKey('PULocationID') ||
               !columnIndices.containsKey('DOLocationID')) {
             throw FormatException(
@@ -131,6 +180,13 @@ class TaxiDataLoader {
         final dropoffId = _readInt(row, columnIndices['DOLocationID']!);
         final fareIndex = columnIndices['fare_amount'];
         final fare = fareIndex == null ? 0.0 : _readDouble(row, fareIndex);
+        final tripRow = TaxiTripRow(
+          sequence: sequence++,
+          year: year,
+          values: row.map((value) => value.toString()).toList(growable: false),
+          columnIndices: columnIndices,
+        );
+        if (sampleRows.length < sampleLimitOverall) sampleRows.add(tripRow);
 
         if (pickupId != null) {
           final stats = mutableStats.putIfAbsent(
@@ -139,9 +195,15 @@ class TaxiDataLoader {
           );
           stats.pickups++;
           stats.fareTotal += fare;
+          stats.addPickupSample(year, tripRow);
         }
         if (dropoffId != null) {
-          mutableStats.putIfAbsent(dropoffId, _MutableZoneStats.new).dropoffs++;
+          final stats = mutableStats.putIfAbsent(
+            dropoffId,
+            _MutableZoneStats.new,
+          );
+          stats.dropoffs++;
+          stats.addDropoffSample(year, tripRow);
         }
 
         if (fileRows % 100000 == 0) {
@@ -160,6 +222,16 @@ class TaxiDataLoader {
             dropoffs: entry.value.dropoffs,
             fareTotal: entry.value.fareTotal,
           ),
+      },
+      headers: headers.toList(growable: false),
+      sampleRows: sampleRows,
+      pickupRowsByZone: {
+        for (final entry in mutableStats.entries)
+          entry.key: entry.value.pickupRows,
+      },
+      dropoffRowsByZone: {
+        for (final entry in mutableStats.entries)
+          entry.key: entry.value.dropoffRows,
       },
     );
   }
@@ -218,4 +290,22 @@ class _MutableZoneStats {
   int pickups = 0;
   int dropoffs = 0;
   double fareTotal = 0;
+  final _pickupRows = <int, List<TaxiTripRow>>{};
+  final _dropoffRows = <int, List<TaxiTripRow>>{};
+
+  List<TaxiTripRow> get pickupRows =>
+      _pickupRows.values.expand((rows) => rows).toList(growable: false);
+
+  List<TaxiTripRow> get dropoffRows =>
+      _dropoffRows.values.expand((rows) => rows).toList(growable: false);
+
+  void addPickupSample(int year, TaxiTripRow row) {
+    final rows = _pickupRows.putIfAbsent(year, () => []);
+    if (rows.length < TaxiDataLoader.sampleLimitPerZonePerYear) rows.add(row);
+  }
+
+  void addDropoffSample(int year, TaxiTripRow row) {
+    final rows = _dropoffRows.putIfAbsent(year, () => []);
+    if (rows.length < TaxiDataLoader.sampleLimitPerZonePerYear) rows.add(row);
+  }
 }

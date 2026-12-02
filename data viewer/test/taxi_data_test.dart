@@ -52,8 +52,8 @@ void main() {
     test('streams multiple CSVs and aggregates by header names', () async {
       final directory = await Directory.systemTemp.createTemp('taxi-viewer-');
       try {
-        final first = File(p.join(directory.path, 'first.csv'));
-        final second = File(p.join(directory.path, 'second.csv'));
+        final first = File(p.join(directory.path, '2019_first.csv'));
+        final second = File(p.join(directory.path, '2020_second.csv'));
         await first.writeAsString(
           'PULocationID,DOLocationID,fare_amount\n'
           '10,20,5.5\n'
@@ -76,8 +76,58 @@ void main() {
         expect(result.zoneStats[10]?.averageFare, 6);
         expect(result.zoneStats[20]?.dropoffs, 1);
         expect(result.zoneStats[30]?.pickups, 1);
-        expect(progress['first.csv'], 2);
-        expect(progress['second.csv'], 1);
+        expect(result.headers, [
+          'PULocationID',
+          'DOLocationID',
+          'fare_amount',
+          'congestion_surcharge',
+        ]);
+        expect(result.sampleRows.map((row) => row.year), [2019, 2019, 2020]);
+        expect(
+          result.pickupRowsByZone[10]?.first.valueFor('fare_amount'),
+          '5.5',
+        );
+        expect(
+          result.pickupRowsByZone[10]?.last.valueFor('fare_amount'),
+          '6.5',
+        );
+        expect(progress['2019_first.csv'], 2);
+        expect(progress['2020_second.csv'], 1);
+      } finally {
+        await directory.delete(recursive: true);
+      }
+    });
+
+    test('keeps bounded row samples for each zone and year', () async {
+      final directory = await Directory.systemTemp.createTemp('taxi-viewer-');
+      try {
+        final files = <File>[];
+        for (final year in [2019, 2020]) {
+          final file = File(p.join(directory.path, '${year}_trips.csv'));
+          final rows = List.generate(
+            TaxiDataLoader.sampleLimitPerZonePerYear + 5,
+            (_) => '1,2,4.5',
+          ).join('\n');
+          await file.writeAsString(
+            'PULocationID,DOLocationID,fare_amount\n$rows\n',
+          );
+          files.add(file);
+        }
+
+        final result = await TaxiDataLoader.loadTrips(
+          files,
+          onProgress: (_, _) {},
+        );
+
+        expect(result.zoneStats[1]?.pickups, 60);
+        expect(
+          result.pickupRowsByZone[1],
+          hasLength(TaxiDataLoader.sampleLimitPerZonePerYear * 2),
+        );
+        expect(result.pickupRowsByZone[1]!.map((row) => row.year).toSet(), {
+          2019,
+          2020,
+        });
       } finally {
         await directory.delete(recursive: true);
       }

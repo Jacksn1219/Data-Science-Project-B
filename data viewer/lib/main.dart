@@ -69,6 +69,7 @@ class _TaxiDashboardState extends State<TaxiDashboard> {
   static const _years = [2017, 2018, 2019, 2020];
 
   final _folderController = TextEditingController(text: _defaultFolder);
+  final _tableSearchController = TextEditingController();
   final Set<int> _selectedYears = {2020};
   List<TaxiZone> _zones = [];
   TaxiDataset? _dataset;
@@ -80,6 +81,9 @@ class _TaxiDashboardState extends State<TaxiDashboard> {
   String _status = 'Choose years, then analyze the CSV files.';
   String _progressFile = '';
   int _progressRows = 0;
+  int _tablePage = 0;
+
+  static const _tablePageSize = 50;
 
   @override
   void initState() {
@@ -90,6 +94,7 @@ class _TaxiDashboardState extends State<TaxiDashboard> {
   @override
   void dispose() {
     _folderController.dispose();
+    _tableSearchController.dispose();
     super.dispose();
   }
 
@@ -110,6 +115,46 @@ class _TaxiDashboardState extends State<TaxiDashboard> {
     return _showPickups ? zoneStats?.pickups ?? 0 : zoneStats?.dropoffs ?? 0;
   }
 
+  List<TaxiTripRow> get _matchingRows {
+    final dataset = _dataset;
+    if (dataset == null) return const [];
+
+    final sampleByZone = _showPickups
+        ? dataset.pickupRowsByZone
+        : dataset.dropoffRowsByZone;
+    final candidates = <TaxiTripRow>[];
+    if (_selectedZoneId != null) {
+      candidates.addAll(sampleByZone[_selectedZoneId] ?? const []);
+    } else if (_borough != null) {
+      for (final zone in _zones.where((zone) => zone.borough == _borough)) {
+        candidates.addAll(sampleByZone[zone.id] ?? const []);
+      }
+    } else {
+      candidates.addAll(dataset.sampleRows);
+    }
+
+    final seen = <int>{};
+    final query = _tableSearchController.text.trim().toLowerCase();
+    return candidates.where((row) {
+      if (!seen.add(row.sequence)) return false;
+      if (query.isEmpty) return true;
+      return row.year.toString().contains(query) ||
+          dataset.headers.any(
+            (header) => row.valueFor(header).toLowerCase().contains(query),
+          );
+    }).toList()..sort((a, b) => a.sequence.compareTo(b.sequence));
+  }
+
+  String get _tableAreaDescription {
+    if (_selectedZoneId != null) {
+      final zone = _zones
+          .where((item) => item.id == _selectedZoneId)
+          .firstOrNull;
+      if (zone != null) return '${zone.name} · ${zone.borough}';
+    }
+    return _borough ?? 'all zones';
+  }
+
   Future<void> _chooseFolder() async {
     final directoryUri = await FilePicker.pickDirectory(
       dialogTitle: 'Choose the NYC taxi dataset folder',
@@ -121,6 +166,7 @@ class _TaxiDashboardState extends State<TaxiDashboard> {
       _folderController.text = path;
       _error = null;
       _dataset = null;
+      _tablePage = 0;
       _status = 'Folder selected. Choose years and analyze.';
     });
   }
@@ -218,6 +264,7 @@ class _TaxiDashboardState extends State<TaxiDashboard> {
         _zones = zones;
         _dataset = dataset;
         _selectedZoneId = null;
+        _tablePage = 0;
         _status =
             'Analyzed ${_selectedYears.toList()..sort()} · ${_formatNumber(dataset.tripCount)} trips';
       });
@@ -231,6 +278,7 @@ class _TaxiDashboardState extends State<TaxiDashboard> {
   void _selectBorough(String? borough) {
     setState(() {
       _borough = borough;
+      _tablePage = 0;
       if (_selectedZoneId != null &&
           borough != null &&
           !_zones.any(
@@ -384,6 +432,8 @@ class _TaxiDashboardState extends State<TaxiDashboard> {
                     );
                   },
                 ),
+                const SizedBox(height: 18),
+                _buildTripTable(),
               ],
             ),
           ),
@@ -557,8 +607,10 @@ class _TaxiDashboardState extends State<TaxiDashboard> {
                       ),
                     ],
                     selected: {_showPickups},
-                    onSelectionChanged: (selection) =>
-                        setState(() => _showPickups = selection.first),
+                    onSelectionChanged: (selection) => setState(() {
+                      _showPickups = selection.first;
+                      _tablePage = 0;
+                    }),
                     showSelectedIcon: false,
                   ),
                 ],
@@ -582,6 +634,7 @@ class _TaxiDashboardState extends State<TaxiDashboard> {
                           setState(() {
                             _borough = zone.borough;
                             _selectedZoneId = id;
+                            _tablePage = 0;
                           });
                         },
                       ),
@@ -658,7 +711,10 @@ class _TaxiDashboardState extends State<TaxiDashboard> {
                           child: Text('${zone.name} · ${zone.id}'),
                         ),
                     ],
-                    onChanged: (id) => setState(() => _selectedZoneId = id),
+                    onChanged: (id) => setState(() {
+                      _selectedZoneId = id;
+                      _tablePage = 0;
+                    }),
                   ),
                 ],
               ),
@@ -715,6 +771,7 @@ class _TaxiDashboardState extends State<TaxiDashboard> {
                           onTap: () => setState(() {
                             _borough = zone.borough;
                             _selectedZoneId = zone.id;
+                            _tablePage = 0;
                           }),
                           title: Text(
                             zone.name,
@@ -733,6 +790,173 @@ class _TaxiDashboardState extends State<TaxiDashboard> {
                       },
                     ),
             ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTripTable() {
+    final rows = _matchingRows;
+    final pageCount = (rows.length / _tablePageSize).ceil();
+    final currentPage = pageCount == 0 ? 0 : _tablePage.clamp(0, pageCount - 1);
+    final start = currentPage * _tablePageSize;
+    final pageRows = rows.skip(start).take(_tablePageSize).toList();
+    final dataset = _dataset;
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(18),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final title = Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Trip rows',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      'Showing sampled ${_showPickups ? 'pickup' : 'drop-off'} rows for $_tableAreaDescription',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ],
+                );
+                final search = SizedBox(
+                  width: constraints.maxWidth < 700 ? double.infinity : 250,
+                  child: TextField(
+                    controller: _tableSearchController,
+                    onChanged: (_) => setState(() => _tablePage = 0),
+                    decoration: InputDecoration(
+                      hintText: 'Search rows',
+                      prefixIcon: const Icon(Icons.search, size: 19),
+                      suffixIcon: _tableSearchController.text.isEmpty
+                          ? null
+                          : IconButton(
+                              onPressed: () {
+                                _tableSearchController.clear();
+                                setState(() => _tablePage = 0);
+                              },
+                              icon: const Icon(Icons.close, size: 17),
+                              tooltip: 'Clear search',
+                            ),
+                      border: const OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                  ),
+                );
+                if (constraints.maxWidth < 700) {
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [title, const SizedBox(height: 10), search],
+                  );
+                }
+                return Row(
+                  children: [
+                    Expanded(child: title),
+                    const SizedBox(width: 12),
+                    search,
+                  ],
+                );
+              },
+            ),
+            const SizedBox(height: 8),
+            Text(
+              dataset == null
+                  ? 'Analyze a year to load trip rows. Rows are sampled while the source files are streamed.'
+                  : '${_formatNumber(rows.length)} sampled rows match · up to ${TaxiDataLoader.sampleLimitPerZonePerYear} rows per zone and year are retained to limit memory use',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+            const SizedBox(height: 12),
+            if (dataset == null)
+              const _TablePlaceholder(
+                message: 'Trip rows will appear here after analysis.',
+              )
+            else if (pageRows.isEmpty)
+              _TablePlaceholder(
+                message: _tableSearchController.text.isNotEmpty
+                    ? 'No sampled rows match "${_tableSearchController.text}".'
+                    : 'No sampled rows for this area and direction. Try another zone or switch between pickups and drop-offs.',
+              )
+            else
+              ClipRRect(
+                borderRadius: BorderRadius.circular(10),
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: DataTable(
+                    headingRowHeight: 42,
+                    dataRowMinHeight: 38,
+                    dataRowMaxHeight: 46,
+                    horizontalMargin: 14,
+                    columnSpacing: 20,
+                    columns: [
+                      const DataColumn(label: Text('Year')),
+                      for (final header in dataset.headers)
+                        DataColumn(label: Text(header)),
+                    ],
+                    rows: [
+                      for (final row in pageRows)
+                        DataRow(
+                          cells: [
+                            DataCell(Text('${row.year}')),
+                            for (final header in dataset.headers)
+                              DataCell(
+                                ConstrainedBox(
+                                  constraints: const BoxConstraints(
+                                    maxWidth: 180,
+                                  ),
+                                  child: Text(
+                                    row.valueFor(header).isEmpty
+                                        ? '—'
+                                        : row.valueFor(header),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            if (dataset != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 10),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    Text(
+                      rows.isEmpty
+                          ? '0 rows'
+                          : '${start + 1}–${start + pageRows.length} of ${rows.length}',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                    const SizedBox(width: 8),
+                    IconButton(
+                      onPressed: currentPage > 0
+                          ? () => setState(() => _tablePage = currentPage - 1)
+                          : null,
+                      tooltip: 'Previous page',
+                      icon: const Icon(Icons.chevron_left),
+                    ),
+                    Text(
+                      '${pageCount == 0 ? 0 : currentPage + 1} / $pageCount',
+                    ),
+                    IconButton(
+                      onPressed: currentPage + 1 < pageCount
+                          ? () => setState(() => _tablePage = currentPage + 1)
+                          : null,
+                      tooltip: 'Next page',
+                      icon: const Icon(Icons.chevron_right),
+                    ),
+                  ],
+                ),
+              ),
           ],
         ),
       ),
@@ -949,6 +1173,30 @@ class _MapPlaceholder extends StatelessWidget {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _TablePlaceholder extends StatelessWidget {
+  const _TablePlaceholder({required this.message});
+
+  final String message;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 32),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF7F9F8),
+        border: Border.all(color: const Color(0xFFE5EBE9)),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Text(
+        message,
+        textAlign: TextAlign.center,
+        style: Theme.of(context).textTheme.bodyMedium,
       ),
     );
   }

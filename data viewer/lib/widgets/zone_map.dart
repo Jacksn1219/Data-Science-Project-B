@@ -1,5 +1,9 @@
 import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
+import 'package:flutter_map/flutter_map.dart';
+import 'package:latlong2/latlong.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../data/taxi_data.dart';
 
@@ -26,162 +30,182 @@ class ZoneMap extends StatefulWidget {
 }
 
 class _ZoneMapState extends State<ZoneMap> {
-  final _paintKey = GlobalKey();
+  final _mapController = MapController();
+  final LayerHitNotifier<int> _hitNotifier = ValueNotifier(null);
 
-  @override
-  Widget build(BuildContext context) {
-    final painter = _ZoneMapPainter(
-      zones: widget.zones,
-      stats: widget.stats,
-      borough: widget.borough,
-      selectedZoneId: widget.selectedZoneId,
-      showPickups: widget.showPickups,
-    );
-
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTapDown: (details) {
-        final renderBox =
-            _paintKey.currentContext?.findRenderObject() as RenderBox?;
-        if (renderBox == null) return;
-        final zoneId = painter.zoneAt(details.localPosition, renderBox.size);
-        if (zoneId != null) widget.onZoneSelected(zoneId);
-      },
-      child: CustomPaint(
-        key: _paintKey,
-        painter: painter,
-        child: const SizedBox.expand(),
-      ),
-    );
-  }
-}
-
-class _ZoneMapPainter extends CustomPainter {
-  _ZoneMapPainter({
-    required this.zones,
-    required this.stats,
-    required this.borough,
-    required this.selectedZoneId,
-    required this.showPickups,
-  });
-
-  final List<TaxiZone> zones;
-  final Map<int, ZoneTripStats> stats;
-  final String? borough;
-  final int? selectedZoneId;
-  final bool showPickups;
-  final Map<int, Path> _paths = {};
-
-  static const _padding = 18.0;
-  static const _noData = Color(0xFFE7ECEF);
-  static const _low = Color(0xFFD8EEE9);
-  static const _high = Color(0xFF087F73);
-  static const _outline = Color(0xFFA8B5BA);
-  static const _selected = Color(0xFFDC8B2C);
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    _paths.clear();
-    if (zones.isEmpty) return;
-
-    final coordinates = [
-      for (final zone in zones)
-        for (final polygon in zone.polygons)
-          for (final ring in polygon)
-            for (final point in ring) _project(point),
-    ];
-    if (coordinates.isEmpty) return;
-
-    var minX = coordinates.first.dx;
-    var maxX = minX;
-    var minY = coordinates.first.dy;
-    var maxY = minY;
-    for (final point in coordinates.skip(1)) {
-      minX = math.min(minX, point.dx);
-      maxX = math.max(maxX, point.dx);
-      minY = math.min(minY, point.dy);
-      maxY = math.max(maxY, point.dy);
-    }
-
-    final width = math.max(maxX - minX, 0.000001);
-    final height = math.max(maxY - minY, 0.000001);
-    final scale = math.min(
-      (size.width - _padding * 2) / width,
-      (size.height - _padding * 2) / height,
-    );
-    final drawWidth = width * scale;
-    final drawHeight = height * scale;
-    final left = (size.width - drawWidth) / 2;
-    final top = (size.height - drawHeight) / 2;
-
-    Offset toCanvas(Offset point) => Offset(
-      left + (_project(point).dx - minX) * scale,
-      top + (maxY - _project(point).dy) * scale,
-    );
-
-    final maximum = zones.fold<int>(
+  List<Polygon<int>> get _polygons {
+    final maximum = widget.zones.fold<int>(
       0,
       (value, zone) =>
-          math.max(value, _countFor(stats[zone.id], showPickups)).toInt(),
+          math.max(value, _countFor(widget.stats[zone.id])).toInt(),
     );
 
-    for (final zone in zones) {
-      final path = Path()..fillType = PathFillType.evenOdd;
-      for (final polygon in zone.polygons) {
-        for (final ring in polygon) {
-          if (ring.isEmpty) continue;
-          path.moveTo(toCanvas(ring.first).dx, toCanvas(ring.first).dy);
-          for (final point in ring.skip(1)) {
-            final canvasPoint = toCanvas(point);
-            path.lineTo(canvasPoint.dx, canvasPoint.dy);
-          }
-          path.close();
-        }
-      }
-      _paths[zone.id] = path;
+    return [
+      for (final zone in widget.zones)
+        for (final rings in zone.polygons)
+          if (rings.isNotEmpty && rings.first.length >= 3)
+            Polygon<int>(
+              points: _toLatLng(rings.first),
+              holePointsList: [
+                for (final ring in rings.skip(1))
+                  if (ring.length >= 3) _toLatLng(ring),
+              ],
+              color: _fillColor(zone, maximum),
+              borderColor: zone.id == widget.selectedZoneId
+                  ? const Color(0xFFFF9E3D)
+                  : const Color(0xFF415B63).withValues(alpha: 0.72),
+              borderStrokeWidth: zone.id == widget.selectedZoneId ? 2.4 : 0.8,
+              hitValue: zone.id,
+            ),
+    ];
+  }
 
-      final active = borough == null || zone.borough == borough;
-      final count = _countFor(stats[zone.id], showPickups);
-      final fill = !active
-          ? const Color(0xFFF2F4F5)
-          : count == 0
-          ? _noData
-          : Color.lerp(
-                  _low,
-                  _high,
-                  math.log(count + 1) / math.max(math.log(maximum + 1), 1),
-                ) ??
-                _low;
-      canvas.drawPath(path, Paint()..color = fill);
-      canvas.drawPath(
-        path,
-        Paint()
-          ..color = zone.id == selectedZoneId ? _selected : _outline
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = zone.id == selectedZoneId ? 2 : 0.65,
+  @override
+  void dispose() {
+    _mapController.dispose();
+    _hitNotifier.dispose();
+    super.dispose();
+  }
+
+  Color _fillColor(TaxiZone zone, int maximum) {
+    if (widget.borough != null && widget.borough != zone.borough) {
+      return const Color(0xFF83939A).withValues(alpha: 0.18);
+    }
+    if (zone.id == widget.selectedZoneId) {
+      return const Color(0xFFFF9E3D).withValues(alpha: 0.62);
+    }
+    final count = _countFor(widget.stats[zone.id]);
+    if (count == 0) return const Color(0xFFE7ECEF).withValues(alpha: 0.58);
+    final intensity = math.log(count + 1) / math.max(math.log(maximum + 1), 1);
+    return Color.lerp(
+          const Color(0xFFB7DED6),
+          const Color(0xFF087F73),
+          intensity,
+        )?.withValues(alpha: 0.66) ??
+        const Color(0xFFB7DED6);
+  }
+
+  int _countFor(ZoneTripStats? stats) =>
+      widget.showPickups ? stats?.pickups ?? 0 : stats?.dropoffs ?? 0;
+
+  List<LatLng> _toLatLng(List<Offset> ring) => [
+    for (final point in ring) LatLng(point.dy, point.dx),
+  ];
+
+  void _selectTappedZone() {
+    final hitValues = _hitNotifier.value?.hitValues;
+    if (hitValues == null || hitValues.isEmpty) return;
+    widget.onZoneSelected(hitValues.first);
+  }
+
+  Future<void> _openOsmCopyright() async {
+    final opened = await launchUrl(
+      Uri.parse('https://www.openstreetmap.org/copyright'),
+    );
+    if (!opened && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not open the OpenStreetMap page.')),
       );
     }
   }
 
-  int? zoneAt(Offset position, Size size) {
-    if (_paths.isEmpty || size.isEmpty) return null;
-    for (final zone in zones.reversed) {
-      if (_paths[zone.id]?.contains(position) ?? false) return zone.id;
-    }
-    return null;
-  }
-
   @override
-  bool shouldRepaint(covariant _ZoneMapPainter oldDelegate) =>
-      oldDelegate.zones != zones ||
-      oldDelegate.stats != stats ||
-      oldDelegate.borough != borough ||
-      oldDelegate.selectedZoneId != selectedZoneId ||
-      oldDelegate.showPickups != showPickups;
+  Widget build(BuildContext context) {
+    return FlutterMap(
+      mapController: _mapController,
+      options: const MapOptions(
+        initialCenter: LatLng(40.7128, -74.0060),
+        initialZoom: 9.5,
+        minZoom: 8,
+        maxZoom: 18,
+      ),
+      children: [
+        TileLayer(
+          urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+          userAgentPackageName: 'com.jacksn1219.taxi_data_viewer',
+        ),
+        GestureDetector(
+          behavior: HitTestBehavior.translucent,
+          onTap: _selectTappedZone,
+          child: PolygonLayer<int>(
+            polygons: _polygons,
+            hitNotifier: _hitNotifier,
+            simplificationTolerance: 0,
+          ),
+        ),
+        RichAttributionWidget(
+          alignment: AttributionAlignment.bottomRight,
+          attributions: [
+            TextSourceAttribution(
+              'OpenStreetMap contributors',
+              prependCopyright: false,
+              onTap: _openOsmCopyright,
+            ),
+          ],
+        ),
+        Align(
+          alignment: Alignment.topRight,
+          child: Padding(
+            padding: const EdgeInsets.all(10),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _MapControl(
+                  icon: Icons.add,
+                  tooltip: 'Zoom in',
+                  onPressed: () {
+                    final camera = _mapController.camera;
+                    _mapController.move(camera.center, camera.zoom + 1);
+                  },
+                ),
+                const SizedBox(height: 4),
+                _MapControl(
+                  icon: Icons.remove,
+                  tooltip: 'Zoom out',
+                  onPressed: () {
+                    final camera = _mapController.camera;
+                    _mapController.move(camera.center, camera.zoom - 1);
+                  },
+                ),
+                const SizedBox(height: 4),
+                _MapControl(
+                  icon: Icons.my_location,
+                  tooltip: 'Recenter on New York City',
+                  onPressed: () =>
+                      _mapController.move(const LatLng(40.7128, -74.0060), 9.5),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
 }
 
-int _countFor(ZoneTripStats? stats, bool pickups) =>
-    pickups ? stats?.pickups ?? 0 : stats?.dropoffs ?? 0;
+class _MapControl extends StatelessWidget {
+  const _MapControl({
+    required this.icon,
+    required this.tooltip,
+    required this.onPressed,
+  });
 
-Offset _project(Offset point) =>
-    Offset(point.dx * math.cos(40.7 * math.pi / 180), point.dy);
+  final IconData icon;
+  final String tooltip;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Colors.white,
+      elevation: 2,
+      borderRadius: BorderRadius.circular(8),
+      child: IconButton(
+        onPressed: onPressed,
+        tooltip: tooltip,
+        visualDensity: VisualDensity.compact,
+        icon: Icon(icon, size: 19),
+      ),
+    );
+  }
+}
