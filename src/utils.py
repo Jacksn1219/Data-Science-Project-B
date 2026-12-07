@@ -27,7 +27,7 @@ def load_csv_data(file_path):
 def load_tennis_data(folder_path, doubles=False, futures=False, challengers=False, players=False, rankings=False) -> pd.DataFrame|None:
     """
     Load tennis data from a CSV file into a pandas DataFrame.
-    ONLY ONE of the data types (doubles, futures, challengers, players) can be requested at a time.
+    ONLY ONE of the data types (doubles, futures, challengers, players, rankings) can be requested at a time.
     If none are specified, singles data will be loaded by default.
 
     Parameters:
@@ -41,12 +41,11 @@ def load_tennis_data(folder_path, doubles=False, futures=False, challengers=Fals
     Returns:
     pd.DataFrame: The loaded DataFrame.
     """
-
-    if sum((doubles, futures, challengers, players)) > 1:
+    if sum((doubles, futures, challengers, players, rankings)) > 1:
         raise ValueError("Only one data type can be requested at a time.")
 
     requested = {
-        "singles": not any((doubles, futures, challengers, players)),
+        "singles": not any((doubles, futures, challengers, players, rankings)),
         "doubles": doubles,
         "futures": futures,
         "challengers": challengers,
